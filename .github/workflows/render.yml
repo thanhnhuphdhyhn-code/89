@@ -1,0 +1,208 @@
+# Renders the 9:39 "Java vs Bedrock" video (engines/minecraft, composition Versus) in parallel chunks: 1920x1080, 60 fps.
+# Mojang textures and sounds are NOT in the repo: each job downloads the official 26.1.1 client jar and extracts the textures;
+# the merge job downloads the sound effects it uses from Mojang's asset servers (synthesised stand-ins if that fails).
+# No subtitles (long video). Each chunk is encoded once at final quality and only joined at the end, never encoded twice.
+# Finished chunks travel to the merge job in the Actions cache (10 GB, free), so the 500 MB artifact quota of a private repo
+# only has to hold the final mp4. A chunk is filed under the hash of project.zip + its frames + the two look inputs, so a later
+# run (even with a changed render.yml) takes every chunk that is already finished instead of rendering it again.
+# test_run: 2 tiny chunks (1 s of video) through every step up to the final mp4, about 6 minutes: run it first.
+# Repo root holds only project.zip + this file; EVERY job unzips project.zip first, from the repo root.
+name: Render Java vs Bedrock 1080p60
+on:
+  workflow_dispatch:
+    inputs:
+      chunk_frames: { description: "output frames per parallel job (34742 total @60fps; 1738 = 20 jobs, the maximum)", default: "1738" }
+      test_run: { description: "TEST: only the first second, through every step up to the mp4 (about 6 minutes)", type: boolean, default: false }
+      smooth_edges: { description: "smoothed block edges (4x antialiasing): costs about 2.5 times the minutes; unticked = edges as in the game", type: boolean, default: false }
+      light_backdrop: { description: "light backdrop (radius 120): a little faster, far land is cut off; leave unticked unless jobs time out", type: boolean, default: false }
+env:
+  MC_VERSION: "26.1.1"
+  ME: claude-shorts-skills-main/engines/minecraft   # where project.zip unpacks (relative to the repo root)
+  OUT_TOTAL: "34742"  # 60fps output frames = 579.03 s (17371 key frames at 30fps)
+  AUDIO: out/mix.wav  # built by the merge job: voice + sound effects
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs: { matrix: "${{ steps.m.outputs.matrix }}", n: "${{ steps.m.outputs.n }}", total: "${{ steps.m.outputs.total }}" }
+    steps:
+      - id: m
+        run: |
+          python3 - >>"$GITHUB_OUTPUT" <<PY
+          import json, math
+          test = "${{ inputs.test_run }}" == "true"
+          t = 60 if test else int("${{ env.OUT_TOTAL }}")
+          c = 30 if test else max(int("${{ inputs.chunk_frames }}" or 1738), math.ceil(t / 20))   # never more than 20 jobs
+          inc = [{"idx": i, "start": s, "end": min(s + c, t)} for i, s in enumerate(range(0, t, c))]
+          print("matrix=" + json.dumps({"include": inc}))
+          print("n=" + str(len(inc)))
+          print("total=" + str(t))
+          PY
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy: { fail-fast: false, max-parallel: 20, matrix: "${{ fromJson(needs.plan.outputs.matrix) }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Was this chunk already rendered by an earlier run?
+        id: have
+        uses: actions/cache/restore@v4
+        with: { path: "chunk-${{ matrix.idx }}.mp4", key: "chunk-${{ hashFiles('project.zip') }}-aa${{ inputs.smooth_edges }}-light${{ inputs.light_backdrop }}-${{ matrix.start }}-${{ matrix.end }}", lookup-only: true }
+      - name: Unzip project.zip
+        if: steps.have.outputs.cache-hit != 'true'
+        working-directory: ${{ github.workspace }}
+        run: unzip -q project.zip
+      - uses: actions/setup-node@v4
+        if: steps.have.outputs.cache-hit != 'true'
+        with: { node-version: 24 }
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core python3-pil
+        if: steps.have.outputs.cache-hit != 'true'
+      - run: npm ci || npm install
+        if: steps.have.outputs.cache-hit != 'true'
+        working-directory: ${{ env.ME }}
+      - name: Official Mojang client jar -> textures
+        if: steps.have.outputs.cache-hit != 'true'
+        working-directory: ${{ env.ME }}
+        run: |
+          M=$(curl -fsSL --retry 5 https://piston-meta.mojang.com/mc/game/version_manifest_v2.json | python3 -c "import sys,json;print([v['url'] for v in json.load(sys.stdin)['versions'] if v['id']=='$MC_VERSION'][0])")
+          J=$(curl -fsSL --retry 5 "$M" | python3 -c "import sys,json;print(json.load(sys.stdin)['downloads']['client']['url'])")
+          curl -fsSL --retry 5 "$J" -o "$RUNNER_TEMP/client.jar"
+          python3 -I tools/mc_extract.py --jar "$RUNNER_TEMP/client.jar"
+      - name: Stage the 32 sets, skins, screens, plan and direction
+        if: steps.have.outputs.cache-hit != 'true'
+        working-directory: ${{ env.ME }}
+        run: python3 scripts/versus/build_versus.py --jar "$RUNNER_TEMP/client.jar"
+      - name: Backdrop check (and optional light backdrop)
+        if: steps.have.outputs.cache-hit != 'true'
+        working-directory: ${{ env.ME }}
+        env: { LIGHT: "${{ inputs.light_backdrop }}" }
+        run: |
+          python3 - <<'PY'
+          import glob, json, os
+          light = os.environ.get("LIGHT") == "true"
+          ws = sorted(glob.glob("public/mc-preview/versus/*/world.json"))
+          if len(ws) != 32:
+              raise SystemExit(f"::error::{len(ws)} sets under public/mc-preview/versus/, wanted 32")
+          for w in ws:
+              f = os.path.join(os.path.dirname(w), "backdrop.json")
+              b = json.load(open(f))
+              if light:
+                  b.update(radius=120, light=True)
+                  json.dump(b, open(f, "w"))
+          print(len(ws), "backdrops ok", "(light)" if light else "")
+          PY
+          python3 scripts/versus/check_public.py
+      - run: npx remotion browser ensure
+        if: steps.have.outputs.cache-hit != 'true'
+        working-directory: ${{ env.ME }}
+      - name: Render frames ${{ matrix.start }}-${{ matrix.end }} (one process per core, 2 to 4)
+        if: steps.have.outputs.cache-hit != 'true'
+        working-directory: ${{ env.ME }}
+        env: { COMP: Versus, AA: "${{ inputs.smooth_edges && '1' || '0' }}" }
+        run: |
+          P=$(nproc); if [ "$P" -lt 2 ]; then P=2; fi; if [ "$P" -gt 4 ]; then P=4; fi
+          pids=()
+          for k in $(seq 0 $((P - 1))); do
+            node scripts/ci/render_frames.mjs $k $P ${{ matrix.start }} ${{ matrix.end }} > "render_$k.log" 2>&1 &
+            pids+=($!)
+          done
+          rc=0
+          for p in "${pids[@]}"; do wait "$p" || rc=$?; done
+          for k in $(seq 0 $((P - 1))); do
+            echo "=== process $k: last lines (404 noise removed) ==="
+            grep -v -e "backdrop.json" -e "Failed to load resource" "render_$k.log" | tail -25
+          done
+          if [ "$rc" -ne 0 ]; then echo "::error::a render process failed with exit code $rc (see the last lines above)"; exit "$rc"; fi
+          test "$(ls out/frames | wc -l)" -eq $(( ${{ matrix.end }} - ${{ matrix.start }} ))
+      - name: Encode chunk (final quality)
+        if: steps.have.outputs.cache-hit != 'true'
+        working-directory: ${{ env.ME }}
+        run: |
+          N=$(( ${{ matrix.end }} - ${{ matrix.start }} ))
+          ffmpeg -y -v error -framerate 60 -start_number ${{ matrix.start }} -i out/frames/f%05d.jpg -frames:v $N \
+            -vf "scale=in_color_matrix=bt601:in_range=pc:out_color_matrix=bt709:out_range=tv,format=yuv420p" \
+            -c:v libx264 -preset medium -crf 20 -maxrate 6500k -bufsize 13M -g 120 -video_track_timescale 15360 \
+            -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv "$GITHUB_WORKSPACE/chunk-${{ matrix.idx }}.mp4"
+          C="$GITHUB_WORKSPACE/chunk-${{ matrix.idx }}.mp4"; ls -l "$C"
+          # json, not csv: newer ffprobe versions add a comma after the number
+          F=$(ffprobe -v error -count_packets -select_streams v:0 -show_entries stream=nb_read_packets -of json "$C" | python3 -c "import sys,json;print(int(json.load(sys.stdin)['streams'][0]['nb_read_packets']))")
+          echo "chunk frames: $F (expected $N)"
+          if [ "$F" -ne "$N" ]; then echo "::error::the chunk has $F frames, wanted $N"; exit 1; fi
+      - name: Keep the chunk for the merge job (cache)
+        if: steps.have.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with: { path: "chunk-${{ matrix.idx }}.mp4", key: "chunk-${{ hashFiles('project.zip') }}-aa${{ inputs.smooth_edges }}-light${{ inputs.light_backdrop }}-${{ matrix.start }}-${{ matrix.end }}" }
+      - name: Is it really in the cache?
+        if: steps.have.outputs.cache-hit != 'true'
+        id: look
+        uses: actions/cache/restore@v4
+        with: { path: "chunk-${{ matrix.idx }}.mp4", key: "chunk-${{ hashFiles('project.zip') }}-aa${{ inputs.smooth_edges }}-light${{ inputs.light_backdrop }}-${{ matrix.start }}-${{ matrix.end }}", lookup-only: true }
+      - name: If not, hand it over as a one-day artifact
+        if: steps.have.outputs.cache-hit != 'true' && steps.look.outputs.cache-hit != 'true'
+        uses: actions/upload-artifact@v4
+        with: { name: "chunk-${{ matrix.idx }}", path: "chunk-${{ matrix.idx }}.mp4", retention-days: 1, overwrite: true }
+  merge:
+    needs: [plan, render]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project.zip
+        working-directory: ${{ github.workspace }}
+        run: unzip -q project.zip
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg python3-numpy
+      # the chunks (up to 20), then any that had to travel as an artifact
+      - { uses: actions/cache/restore@v4, if: "${{ needs.plan.outputs.n > 0 }}", with: { path: chunk-0.mp4, key: "chunk-${{ hashFiles('project.zip') }}-aa${{ inputs.smooth_edges }}-light${{ inputs.light_backdrop }}-${{ fromJson(needs.plan.outputs.matrix).include[0].start }}-${{ fromJson(needs.plan.outputs.matrix).include[0].end }}" } }
+      - { uses: actions/cache/restore@v4, if: "${{ needs.plan.outputs.n > 1 }}", with: { path: chunk-1.mp4, key: "chunk-${{ hashFiles('project.zip') }}-aa${{ inputs.smooth_edges }}-light${{ inputs.light_backdrop }}-${{ fromJson(needs.plan.outputs.matrix).include[1].start }}-${{ fromJson(needs.plan.outputs.matrix).include[1].end }}" } }
+      - { uses: actions/cache/restore@v4, if: "${{ needs.plan.outputs.n > 2 }}", with: { path: chunk-2.mp4, key: "chunk-${{ hashFiles('project.zip') }}-aa${{ inputs.smooth_edges }}-light${{ inputs.light_backdrop }}-${{ fromJson(needs.plan.outputs.matrix).include[2].start }}-${{ fromJson(needs.plan.outputs.matrix).include[2].end }}" } }
+      - { uses: actions/cache/restore@v4, if: "${{ needs.plan.outputs.n > 3 }}", with: { path: chunk-3.mp4, key: "chunk-${{ hashFiles('project.zip') }}-aa${{ inputs.smooth_edges }}-light${{ inputs.light_backdrop }}-${{ fromJson(needs.plan.outputs.matrix).include[3].start }}-${{ fromJson(needs.plan.outputs.matrix).include[3].end }}" } }
+      - { uses: actions/cache/restore@v4, if: "${{ needs.plan.outputs.n > 4 }}", with: { path: chunk-4.mp4, key: "chunk-${{ hashFiles('project.zip') }}-aa${{ inputs.smooth_edges }}-light${{ inputs.light_backdrop }}-${{ fromJson(needs.plan.outputs.matrix).include[4].start }}-${{ fromJson(needs.plan.outputs.matrix).include[4].end }}" } }
+      - { uses: actions/cache/restore@v4, if: "${{ needs.plan.outputs.n > 5 }}", with: { path: chunk-5.mp4, key: "chunk-${{ hashFiles('project.zip') }}-aa${{ inputs.smooth_edges }}-light${{ inputs.light_backdrop }}-${{ fromJson(needs.plan.outputs.matrix).include[5].start }}-${{ fromJson(needs.plan.outputs.matrix).include[5].end }}" } }
+      - { uses: actions/cache/restore@v4, if: "${{ needs.plan.outputs.n > 6 }}", with: { path: chunk-6.mp4, key: "chunk-${{ hashFiles('project.zip') }}-aa${{ inputs.smooth_edges }}-light${{ inputs.light_backdrop }}-${{ fromJson(needs.plan.outputs.matrix).include[6].start }}-${{ fromJson(needs.plan.outputs.matrix).include[6].end }}" } }
+      - { uses: actions/cache/restore@v4, if: "${{ needs.plan.outputs.n > 7 }}", with: { path: chunk-7.mp4, key: "chunk-${{ hashFiles('project.zip') }}-aa${{ inputs.smooth_edges }}-light${{ inputs.light_backdrop }}-${{ fromJson(needs.plan.outputs.matrix).include[7].start }}-${{ fromJson(needs.plan.outputs.matrix).include[7].end }}" } }
+      - { uses: actions/cache/restore@v4, if: "${{ needs.plan.outputs.n > 8 }}", with: { path: chunk-8.mp4, key: "chunk-${{ hashFiles('project.zip') }}-aa${{ inputs.smooth_edges }}-light${{ inputs.light_backdrop }}-${{ fromJson(needs.plan.outputs.matrix).include[8].start }}-${{ fromJson(needs.plan.outputs.matrix).include[8].end }}" } }
+      - { uses: actions/cache/restore@v4, if: "${{ needs.plan.outputs.n > 9 }}", with: { path: chunk-9.mp4, key: "chunk-${{ hashFiles('project.zip') }}-aa${{ inputs.smooth_edges }}-light${{ inputs.light_backdrop }}-${{ fromJson(needs.plan.outputs.matrix).include[9].start }}-${{ fromJson(needs.plan.outputs.matrix).include[9].end }}" } }
+      - { uses: actions/cache/restore@v4, if: "${{ needs.plan.outputs.n > 10 }}", with: { path: chunk-10.mp4, key: "chunk-${{ hashFiles('project.zip') }}-aa${{ inputs.smooth_edges }}-light${{ inputs.light_backdrop }}-${{ fromJson(needs.plan.outputs.matrix).include[10].start }}-${{ fromJson(needs.plan.outputs.matrix).include[10].end }}" } }
+      - { uses: actions/cache/restore@v4, if: "${{ needs.plan.outputs.n > 11 }}", with: { path: chunk-11.mp4, key: "chunk-${{ hashFiles('project.zip') }}-aa${{ inputs.smooth_edges }}-light${{ inputs.light_backdrop }}-${{ fromJson(needs.plan.outputs.matrix).include[11].start }}-${{ fromJson(needs.plan.outputs.matrix).include[11].end }}" } }
+      - { uses: actions/cache/restore@v4, if: "${{ needs.plan.outputs.n > 12 }}", with: { path: chunk-12.mp4, key: "chunk-${{ hashFiles('project.zip') }}-aa${{ inputs.smooth_edges }}-light${{ inputs.light_backdrop }}-${{ fromJson(needs.plan.outputs.matrix).include[12].start }}-${{ fromJson(needs.plan.outputs.matrix).include[12].end }}" } }
+      - { uses: actions/cache/restore@v4, if: "${{ needs.plan.outputs.n > 13 }}", with: { path: chunk-13.mp4, key: "chunk-${{ hashFiles('project.zip') }}-aa${{ inputs.smooth_edges }}-light${{ inputs.light_backdrop }}-${{ fromJson(needs.plan.outputs.matrix).include[13].start }}-${{ fromJson(needs.plan.outputs.matrix).include[13].end }}" } }
+      - { uses: actions/cache/restore@v4, if: "${{ needs.plan.outputs.n > 14 }}", with: { path: chunk-14.mp4, key: "chunk-${{ hashFiles('project.zip') }}-aa${{ inputs.smooth_edges }}-light${{ inputs.light_backdrop }}-${{ fromJson(needs.plan.outputs.matrix).include[14].start }}-${{ fromJson(needs.plan.outputs.matrix).include[14].end }}" } }
+      - { uses: actions/cache/restore@v4, if: "${{ needs.plan.outputs.n > 15 }}", with: { path: chunk-15.mp4, key: "chunk-${{ hashFiles('project.zip') }}-aa${{ inputs.smooth_edges }}-light${{ inputs.light_backdrop }}-${{ fromJson(needs.plan.outputs.matrix).include[15].start }}-${{ fromJson(needs.plan.outputs.matrix).include[15].end }}" } }
+      - { uses: actions/cache/restore@v4, if: "${{ needs.plan.outputs.n > 16 }}", with: { path: chunk-16.mp4, key: "chunk-${{ hashFiles('project.zip') }}-aa${{ inputs.smooth_edges }}-light${{ inputs.light_backdrop }}-${{ fromJson(needs.plan.outputs.matrix).include[16].start }}-${{ fromJson(needs.plan.outputs.matrix).include[16].end }}" } }
+      - { uses: actions/cache/restore@v4, if: "${{ needs.plan.outputs.n > 17 }}", with: { path: chunk-17.mp4, key: "chunk-${{ hashFiles('project.zip') }}-aa${{ inputs.smooth_edges }}-light${{ inputs.light_backdrop }}-${{ fromJson(needs.plan.outputs.matrix).include[17].start }}-${{ fromJson(needs.plan.outputs.matrix).include[17].end }}" } }
+      - { uses: actions/cache/restore@v4, if: "${{ needs.plan.outputs.n > 18 }}", with: { path: chunk-18.mp4, key: "chunk-${{ hashFiles('project.zip') }}-aa${{ inputs.smooth_edges }}-light${{ inputs.light_backdrop }}-${{ fromJson(needs.plan.outputs.matrix).include[18].start }}-${{ fromJson(needs.plan.outputs.matrix).include[18].end }}" } }
+      - { uses: actions/cache/restore@v4, if: "${{ needs.plan.outputs.n > 19 }}", with: { path: chunk-19.mp4, key: "chunk-${{ hashFiles('project.zip') }}-aa${{ inputs.smooth_edges }}-light${{ inputs.light_backdrop }}-${{ fromJson(needs.plan.outputs.matrix).include[19].start }}-${{ fromJson(needs.plan.outputs.matrix).include[19].end }}" } }
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with: { path: ".", pattern: "chunk-*", merge-multiple: true }
+      - name: Voice + sound effects
+        working-directory: ${{ env.ME }}
+        run: |
+          mkdir -p out
+          python3 scripts/versus/fetch_sounds.py || echo "::warning::game sounds not fetched, stand-ins are used"
+          python3 scripts/versus/mix_audio.py projects/versus/voice.m4a "$AUDIO"
+      - name: Join, add the sound, check the frame count
+        run: |
+          set -e
+          n=${{ needs.plan.outputs.n }}; TOTAL=${{ needs.plan.outputs.total }}; rm -f list.txt
+          T=$(python3 -c "print($TOTAL / 60)")
+          for i in $(seq 0 $((n - 1))); do
+            if [ ! -s "chunk-$i.mp4" ]; then echo "::error::chunk $i is missing: run the workflow again, finished chunks are not rendered twice"; exit 1; fi
+            echo "file '$PWD/chunk-$i.mp4'" >> list.txt
+          done
+          ffmpeg -y -v error -f concat -safe 0 -i list.txt -t "$T" -i "$ME/$AUDIO" -map 0:v -map 1:a -c:v copy -c:a aac -b:a 192k -movflags +faststart java-vs-bedrock.mp4
+          ls -l java-vs-bedrock.mp4
+          ffprobe -v error -show_entries stream=codec_type,width,height,r_frame_rate,duration -of csv java-vs-bedrock.mp4
+          F=$(ffprobe -v error -count_packets -select_streams v:0 -show_entries stream=nb_read_packets -of json java-vs-bedrock.mp4 | python3 -c "import sys,json;print(int(json.load(sys.stdin)['streams'][0]['nb_read_packets']))")
+          echo "final frames: $F (expected $TOTAL)"
+          if [ "$F" -ne "$TOTAL" ]; then echo "::error::wrong frame count: $F"; exit 1; fi
+          python3 - <<'PY'
+          import json, subprocess
+          s = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,duration", "-of", "json", "java-vs-bedrock.mp4"]))["streams"]
+          d = {x["codec_type"]: float(x["duration"]) for x in s}
+          print("seconds:", d)
+          if abs(d["video"] - d["audio"]) > 0.1:
+              raise SystemExit("::error::picture and sound do not have the same length")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "java-vs-bedrock-1080p60${{ inputs.test_run && '-TEST' || '' }}", path: java-vs-bedrock.mp4, if-no-files-found: warn, retention-days: 3, compression-level: 0 }
